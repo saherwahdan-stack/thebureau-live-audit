@@ -1,0 +1,780 @@
+name: The Bureau Live Browser Audit
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2 * * *"
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - name: Install audit tools
+        run: |
+          npm init -y
+          npm install playwright lighthouse chrome-launcher
+          npx playwright install --with-deps chromium
+
+      - name: Build and run real-browser audit
+        shell: bash
+        run: |
+          cat > audit.mjs <<'EOF'
+          import fs from "node:fs";
+          import path from "node:path";
+          import crypto from "node:crypto";
+          import { chromium } from "playwright";
+          import lighthouse from "lighthouse";
+          import * as chromeLauncher from "chrome-launcher";
+
+          const BASE = "https://thebureausw.com";
+          const OUT = path.resolve("site");
+          fs.mkdirSync(OUT, { recursive: true });
+
+          const results = {
+            generatedAt: new Date().toISOString(),
+            baseUrl: BASE,
+            browser: {},
+            pages: [],
+            banner: {},
+            http: {},
+            links: {},
+            lighthouse: {},
+            score: null
+          };
+
+          const hash = b => crypto.createHash("sha256").update(b).digest("hex");
+
+          async function httpCheck(url) {
+            try {
+              const r = await fetch(url, {
+                redirect: "manual",
+                signal: AbortSignal.timeout(20000)
+              });
+              return {
+                url,
+                status: r.status,
+                location: r.headers.get("location"),
+                contentType: r.headers.get("content-type")
+              };
+            } catch (e) {
+              return { url, error: String(e) };
+            }
+          }
+
+          const browser = await chromium.launch({ headless: true });
+          results.browser.version = browser.version();
+
+          const pageTests = [
+            { name: "en-desktop", url: `${BASE}/en`, width: 1440, height: 900, locale: "en-US" },
+            { name: "ar-desktop", url: `${BASE}/ar`, width: 1440, height: 900, locale: "ar-EG" },
+            { name: "en-mobile", url: `${BASE}/en`, width: 390, height: 844, locale: "en-US", mobile: true },
+            { name: "ar-mobile", url: `${BASE}/ar`, width: 390, height: 844, locale: "ar-EG", mobile: true },
+            { name: "en-tablet", url: `${BASE}/en`, width: 820, height: 1180, locale: "en-US" }
+          ];
+
+          const internalLinks = new Set();
+
+          for (const t of pageTests) {
+            const consoleErrors = [];
+            const failedRequests = [];
+
+            const context = await browser.newContext({
+              viewport: { width: t.width, height: t.height },
+              locale: t.locale,
+              isMobile: !!t.mobile,
+              deviceScaleFactor: t.mobile ? 2 : 1
+            });
+
+            const page = await context.newPage();
+
+            page.on("console", msg => {
+              if (msg.type() === "error") consoleErrors.push(msg.text());
+            });
+
+            page.on("requestfailed", req => {
+              failedRequests.push({
+                url: req.url(),
+                reason: req.failure()?.errorText || "unknown"
+              });
+            });
+
+            let responseStatus = null;
+            let finalUrl = null;
+            let loadError = null;
+
+            try {
+              const response = await page.goto(t.url, {
+                waitUntil: "domcontentloaded",
+                timeout: 60000
+              });
+
+              responseStatus = response?.status() ?? null;
+
+              await page.waitForLoadState("networkidle", {
+                timeout: 15000
+              }).catch(() => {});
+
+              await page.waitForTimeout(1500);
+              finalUrl = page.url();
+            } catch (e) {
+              loadError = String(e);
+            }
+
+            const meta = await page.evaluate(() => ({
+              title: document.title,
+              lang: document.documentElement.lang || "",
+              dir: document.documentElement.dir || "",
+              canonical: document.querySelector('link[rel="canonical"]')?.href || "",
+              h1: [...document.querySelectorAll("h1")]
+                .map(x => x.textContent?.trim())
+                .filter(Boolean),
+              width: document.documentElement.scrollWidth,
+              viewportWidth: window.innerWidth,
+              hrefs: [...document.querySelectorAll("a[href]")].map(a => a.href)
+            })).catch(() => ({
+              title: "",
+              lang: "",
+              dir: "",
+              canonical: "",
+              h1: [],
+              width: 0,
+              viewportWidth: t.width,
+              hrefs: []
+            }));
+
+            for (const href of meta.hrefs || []) {
+              try {
+                const u = new URL(href);
+                if (
+                  u.hostname === "thebureausw.com" &&
+                  /^https?:$/.test(u.protocol)
+                ) {
+                  u.hash = "";
+                  internalLinks.add(u.href);
+                }
+              } catch {}
+            }
+
+            await page.screenshot({
+              path: path.join(OUT, `${t.name}-full.png`),
+              fullPage: true
+            }).catch(() => {});
+
+            results.pages.push({
+              ...t,
+              responseStatus,
+              finalUrl,
+              loadError,
+              title: meta.title,
+              lang: meta.lang,
+              dir: meta.dir,
+              canonical: meta.canonical,
+              h1: meta.h1,
+              horizontalOverflow: meta.width > meta.viewportWidth + 2,
+              consoleErrors,
+              failedRequests
+            });
+
+            if (t.name === "en-desktop") {
+              const hashes = [];
+
+              for (let i = 0; i < 4; i++) {
+                if (i > 0) await page.waitForTimeout(6000);
+
+                const buffer = await page.screenshot({
+                  path: path.join(OUT, `banner-${i + 1}.png`),
+                  fullPage: false
+                });
+
+                hashes.push(hash(buffer));
+              }
+
+              results.banner = {
+                captures: 4,
+                intervalSeconds: 6,
+                uniqueFrames: new Set(hashes).size,
+                motionObserved: new Set(hashes).size > 1
+              };
+            }
+
+            await context.close();
+          }
+
+          const reducedContext = await browser.newContext({
+            viewport: { width: 390, height: 844 },
+            reducedMotion: "reduce"
+          });
+
+          const reducedPage = await reducedContext.newPage();
+
+          await reducedPage.goto(`${BASE}/en`, {
+            waitUntil: "domcontentloaded",
+            timeout: 60000
+          }).catch(() => {});
+
+          await reducedPage.waitForTimeout(1500);
+
+          results.banner.reducedMotionMediaQuery = await reducedPage
+            .evaluate(() =>
+              matchMedia("(prefers-reduced-motion: reduce)").matches
+            )
+            .catch(() => false);
+
+          await reducedPage.screenshot({
+            path: path.join(OUT, "reduced-motion-mobile.png"),
+            fullPage: false
+          }).catch(() => {});
+
+          await reducedContext.close();
+          await browser.close();
+
+          results.http.home = await httpCheck(`${BASE}/`);
+          results.http.en = await httpCheck(`${BASE}/en`);
+          results.http.ar = await httpCheck(`${BASE}/ar`);
+          results.http.robots = await httpCheck(`${BASE}/robots.txt`);
+          results.http.sitemap = await httpCheck(`${BASE}/sitemap.xml`);
+          results.http.httpRedirect = await httpCheck(`http://thebureausw.com/`);
+          results.http.wwwRedirect = await httpCheck(`https://www.thebureausw.com/`);
+          results.http.notFound = await httpCheck(
+            `${BASE}/__qa_nonexistent_404_test__`
+          );
+
+          const linkResults = [];
+
+          for (const href of [...internalLinks].slice(0, 50)) {
+            linkResults.push(await httpCheck(href));
+          }
+
+          results.links.checked = linkResults.length;
+          results.links.failures = linkResults.filter(
+            x => x.error || (x.status && x.status >= 400)
+          );
+          results.links.results = linkResults;
+
+          const chrome = await chromeLauncher.launch({
+            chromePath: chromium.executablePath(),
+            chromeFlags: [
+              "--headless=new",
+              "--no-sandbox",
+              "--disable-gpu"
+            ]
+          });
+
+          async function runLighthouse(label, desktop) {
+            const flags = {
+              port: chrome.port,
+              logLevel: "error",
+              output: ["json", "html"],
+              onlyCategories: [
+                "performance",
+                "accessibility",
+                "best-practices",
+                "seo"
+              ],
+              formFactor: desktop ? "desktop" : "mobile",
+              throttlingMethod: "simulate",
+              screenEmulation: desktop
+                ? {
+                    mobile: false,
+                    width: 1440,
+                    height: 900,
+                    deviceScaleFactor: 1,
+                    disabled: false
+                  }
+                : {
+                    mobile: true,
+                    width: 390,
+                    height: 844,
+                    deviceScaleFactor: 2,
+                    disabled: false
+                  }
+            };
+
+            const rr = await lighthouse(`${BASE}/en`, flags);
+
+            const reports = Array.isArray(rr.report)
+              ? rr.report
+              : [rr.report];
+
+            fs.writeFileSync(
+              path.join(OUT, `lighthouse-${label}.json`),
+              reports[0] || ""
+            );
+
+            fs.writeFileSync(
+              path.join(OUT, `lighthouse-${label}.html`),
+              reports[1] || ""
+            );
+
+            const c = rr.lhr.categories;
+            const a = rr.lhr.audits;
+
+            return {
+              performance: Math.round(
+                (c.performance?.score || 0) * 100
+              ),
+              accessibility: Math.round(
+                (c.accessibility?.score || 0) * 100
+              ),
+              bestPractices: Math.round(
+                (c["best-practices"]?.score || 0) * 100
+              ),
+              seo: Math.round(
+                (c.seo?.score || 0) * 100
+              ),
+              lcpMs:
+                a["largest-contentful-paint"]?.numericValue ?? null,
+              cls:
+                a["cumulative-layout-shift"]?.numericValue ?? null,
+              inpMs:
+                a["interaction-to-next-paint"]?.numericValue ?? null
+            };
+          }
+
+          try {
+            results.lighthouse.mobile =
+              await runLighthouse("mobile", false);
+
+            results.lighthouse.desktop =
+              await runLighthouse("desktop", true);
+          } catch (e) {
+            results.lighthouse.error = String(e);
+          }
+
+          await chrome.kill();
+
+          const pagePasses = results.pages.filter(
+            p =>
+              p.responseStatus &&
+              p.responseStatus < 400 &&
+              !p.loadError &&
+              !p.horizontalOverflow
+          ).length;
+
+          const technicalChecks = [
+            results.http.en.status === 200,
+            results.http.ar.status === 200,
+            results.http.robots.status === 200,
+            results.http.sitemap.status === 200,
+            [301, 302, 307, 308].includes(
+              results.http.httpRedirect.status
+            ),
+            [301, 302, 307, 308].includes(
+              results.http.wwwRedirect.status
+            ),
+            results.http.notFound.status === 404,
+            results.links.failures.length === 0,
+            results.banner.motionObserved === true,
+            pagePasses === results.pages.length
+          ];
+
+          const technicalScore = Math.round(
+            technicalChecks.filter(Boolean).length /
+            technicalChecks.length *
+            100
+          );
+
+          const m = results.lighthouse.mobile || {};
+          const d = results.lighthouse.desktop || {};
+
+          const avg = (a, b) =>
+            Math.round(((a || 0) + (b || 0)) / 2);
+
+          const perf = avg(m.performance, d.performance);
+          const acc = avg(m.accessibility, d.accessibility);
+          const bp = avg(m.bestPractices, d.bestPractices);
+          const seo = avg(m.seo, d.seo);
+
+          results.score = Math.round(
+            perf * 0.40 +
+            acc * 0.20 +
+            bp * 0.15 +
+            seo * 0.15 +
+            technicalScore * 0.10
+          );
+
+          results.technicalScore = technicalScore;
+
+          fs.writeFileSync(
+            path.join(OUT, "latest.json"),
+            JSON.stringify(results, null, 2)
+          );
+
+          const esc = s =>
+            String(s).replace(/[&<>"']/g, c => ({
+              "&": "&amp;",
+              "<": "&lt;",
+              ">": "&gt;",
+              '"': "&quot;",
+              "'": "&#39;"
+            }[c]));
+
+          const row = (label, value) =>
+            `<tr><th>${esc(label)}</th><td>${esc(value)}</td></tr>`;
+
+          const pageRows = results.pages.map(p => `
+            <tr>
+              <td>${esc(p.name)}</td>
+              <td>${esc(p.responseStatus)}</td>
+              <td>${esc(p.lang || "-")}</td>
+              <td>${esc(p.dir || "-")}</td>
+              <td>${p.horizontalOverflow ? "FAIL" : "PASS"}</td>
+              <td>${esc(p.consoleErrors.length)}</td>
+              <td>${esc(p.failedRequests.length)}</td>
+            </tr>
+          `).join("");
+
+          const html = `<!doctype html>
+          <html lang="en">
+          <head>
+            <meta charset="utf-8">
+            <meta
+              name="viewport"
+              content="width=device-width,initial-scale=1"
+            >
+            <meta name="robots" content="noindex,nofollow">
+            <title>The Bureau — Live Browser QA</title>
+
+            <style>
+              body {
+                font-family: system-ui, -apple-system, sans-serif;
+                background: #080d19;
+                color: #eef2f8;
+                margin: 0;
+                padding: 24px;
+              }
+
+              main {
+                max-width: 1180px;
+                margin: auto;
+              }
+
+              h1, h2 {
+                color: #e2b64c;
+              }
+
+              .score {
+                font-size: 44px;
+                font-weight: 800;
+              }
+
+              .card {
+                background: #101827;
+                border: 1px solid #273247;
+                border-radius: 14px;
+                padding: 18px;
+                margin: 18px 0;
+              }
+
+              table {
+                width: 100%;
+                border-collapse: collapse;
+              }
+
+              th, td {
+                border-bottom: 1px solid #273247;
+                padding: 10px;
+                text-align: left;
+                vertical-align: top;
+              }
+
+              img {
+                max-width: 100%;
+                border-radius: 10px;
+                border: 1px solid #273247;
+                margin: 8px 0;
+              }
+
+              a {
+                color: #f0c65a;
+              }
+
+              .grid {
+                display: grid;
+                grid-template-columns:
+                  repeat(auto-fit, minmax(280px, 1fr));
+                gap: 14px;
+              }
+            </style>
+          </head>
+
+          <body>
+          <main>
+
+            <h1>
+              The Bureau — Independent Real-Browser Audit
+            </h1>
+
+            <div class="card">
+              <div class="score">
+                ${results.score}/100
+              </div>
+
+              <div>
+                Technical checks:
+                ${technicalScore}/100
+              </div>
+
+              <div>
+                Generated:
+                ${esc(results.generatedAt)}
+              </div>
+
+              <div>
+                Chromium:
+                ${esc(results.browser.version)}
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>Lighthouse</h2>
+
+              <table>
+                ${row(
+                  "Mobile performance",
+                  m.performance ?? "N/A"
+                )}
+
+                ${row(
+                  "Desktop performance",
+                  d.performance ?? "N/A"
+                )}
+
+                ${row(
+                  "Mobile accessibility",
+                  m.accessibility ?? "N/A"
+                )}
+
+                ${row(
+                  "Desktop accessibility",
+                  d.accessibility ?? "N/A"
+                )}
+
+                ${row(
+                  "Mobile best practices",
+                  m.bestPractices ?? "N/A"
+                )}
+
+                ${row(
+                  "Desktop best practices",
+                  d.bestPractices ?? "N/A"
+                )}
+
+                ${row(
+                  "Mobile SEO",
+                  m.seo ?? "N/A"
+                )}
+
+                ${row(
+                  "Desktop SEO",
+                  d.seo ?? "N/A"
+                )}
+              </table>
+
+              <p>
+                <a href="lighthouse-mobile.html">
+                  Mobile Lighthouse report
+                </a>
+                ·
+                <a href="lighthouse-desktop.html">
+                  Desktop Lighthouse report
+                </a>
+              </p>
+            </div>
+
+            <div class="card">
+              <h2>Live page checks</h2>
+
+              <table>
+                <thead>
+                  <tr>
+                    <th>View</th>
+                    <th>HTTP</th>
+                    <th>lang</th>
+                    <th>dir</th>
+                    <th>Overflow</th>
+                    <th>Console errors</th>
+                    <th>Failed requests</th>
+                  </tr>
+                </thead>
+
+                <tbody>
+                  ${pageRows}
+                </tbody>
+              </table>
+            </div>
+
+            <div class="card">
+              <h2>Smart Banner</h2>
+
+              <p>
+                Motion observed:
+                <strong>
+                  ${
+                    results.banner.motionObserved
+                      ? "PASS"
+                      : "FAIL"
+                  }
+                </strong>
+              </p>
+
+              <p>
+                Unique timed frames:
+                ${esc(results.banner.uniqueFrames)}
+              </p>
+
+              <div class="grid">
+                <img
+                  src="banner-1.png"
+                  alt="Banner capture 1"
+                >
+                <img
+                  src="banner-2.png"
+                  alt="Banner capture 2"
+                >
+                <img
+                  src="banner-3.png"
+                  alt="Banner capture 3"
+                >
+                <img
+                  src="banner-4.png"
+                  alt="Banner capture 4"
+                >
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>Full-page screenshots</h2>
+
+              <div class="grid">
+
+                <a href="en-desktop-full.png">
+                  <img
+                    src="en-desktop-full.png"
+                    alt="English desktop"
+                  >
+                </a>
+
+                <a href="ar-desktop-full.png">
+                  <img
+                    src="ar-desktop-full.png"
+                    alt="Arabic desktop"
+                  >
+                </a>
+
+                <a href="en-mobile-full.png">
+                  <img
+                    src="en-mobile-full.png"
+                    alt="English mobile"
+                  >
+                </a>
+
+                <a href="ar-mobile-full.png">
+                  <img
+                    src="ar-mobile-full.png"
+                    alt="Arabic mobile"
+                  >
+                </a>
+
+              </div>
+            </div>
+
+            <div class="card">
+              <h2>HTTP / Infrastructure</h2>
+
+              <table>
+                ${row(
+                  "HTTP → HTTPS",
+                  JSON.stringify(results.http.httpRedirect)
+                )}
+
+                ${row(
+                  "www redirect",
+                  JSON.stringify(results.http.wwwRedirect)
+                )}
+
+                ${row(
+                  "robots.txt",
+                  JSON.stringify(results.http.robots)
+                )}
+
+                ${row(
+                  "sitemap.xml",
+                  JSON.stringify(results.http.sitemap)
+                )}
+
+                ${row(
+                  "404 test",
+                  JSON.stringify(results.http.notFound)
+                )}
+
+                ${row(
+                  "Internal links checked",
+                  results.links.checked
+                )}
+
+                ${row(
+                  "Broken internal links",
+                  results.links.failures.length
+                )}
+              </table>
+            </div>
+
+            <div class="card">
+              <a href="latest.json">
+                Machine-readable latest.json
+              </a>
+            </div>
+
+          </main>
+          </body>
+          </html>`;
+
+          fs.writeFileSync(
+            path.join(OUT, "index.html"),
+            html
+          );
+
+          EOF
+
+          node audit.mjs
+
+      - name: Configure Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: site
+
+  deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+
+    runs-on: ubuntu-latest
+    needs: audit
+
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
